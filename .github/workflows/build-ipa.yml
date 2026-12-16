@@ -1,0 +1,107 @@
+# Builds DolphiniOS (GameCube/Wii emulator) from OatmealDome/dolphin-ios
+# and publishes an unsigned .ipa to this repo's Releases page.
+# Install the .ipa on iPhone with SideStore (it signs it with your Apple ID).
+
+name: Build iPhone app
+
+on:
+  workflow_dispatch:
+    inputs:
+      upstream_ref:
+        description: "DolphiniOS branch or tag to build (e.g. master or v5.0.0b6)"
+        required: false
+        default: "master"
+  push:
+    branches: [ main ]
+    paths: [ ".github/workflows/**" ]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: build-ipa
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: macos-15
+    timeout-minutes: 180
+
+    env:
+      UPSTREAM_REF: ${{ github.event.inputs.upstream_ref || 'master' }}
+      APP_ROOT: ${{ github.workspace }}/dolphin/Source/iOS/App
+
+    steps:
+      - name: Get DolphiniOS source
+        uses: actions/checkout@v4
+        with:
+          repository: OatmealDome/dolphin-ios
+          ref: ${{ env.UPSTREAM_REF }}
+          path: dolphin
+          submodules: recursive
+
+      - name: Pick newest Xcode
+        run: |
+          XCODE=$(ls -d /Applications/Xcode_*.app | grep -v beta | sort -V | tail -1)
+          echo "Using $XCODE"
+          sudo xcode-select -s "$XCODE"
+          xcodebuild -version
+
+      - name: Install build tools
+        run: |
+          brew install ninja bartycrouch || true
+          brew list cmake >/dev/null 2>&1 || brew install cmake
+          cmake --version; ninja --version; bartycrouch --version || true
+
+      - name: Build app (Release, non-jailbroken)
+        working-directory: dolphin
+        run: |
+          set -o pipefail
+          xcodebuild archive \
+            -project Source/iOS/App/DolphiniOS.xcodeproj \
+            -scheme "DiOS (NJB)" \
+            -configuration "Release (Non-Jailbroken)" \
+            -archivePath "$GITHUB_WORKSPACE/archives/NonJailbroken.xcarchive" \
+            -derivedDataPath "$GITHUB_WORKSPACE/build-Xcode" \
+            -sdk iphoneos -destination generic/platform=iOS \
+            DOL_PBID_ORGANIZATION_IDENTIFIER="com.techphactory" \
+            DOL_BUILD_SOURCE="development" \
+            CURRENT_PROJECT_VERSION=${{ github.run_number }} \
+            CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO \
+            | tee "$GITHUB_WORKSPACE/xcodebuild.log" | grep -E "error:|warning: .*fatal|\*\* (ARCHIVE|BUILD)" || true
+          test -d "$GITHUB_WORKSPACE/archives/NonJailbroken.xcarchive/Products/Applications/DolphiniOS.app"
+
+      - name: Package .ipa
+        run: |
+          set -e
+          WORK=$(mktemp -d)
+          mkdir "$WORK/Payload"
+          cp -R "$GITHUB_WORKSPACE/archives/NonJailbroken.xcarchive/Products/Applications/DolphiniOS.app" "$WORK/Payload/"
+          # Ad-hoc sign so entitlements are embedded; SideStore re-signs on install.
+          if ls "$WORK/Payload/DolphiniOS.app/Frameworks/"* >/dev/null 2>&1; then
+            codesign -f -s - "$WORK/Payload/DolphiniOS.app/Frameworks/"*
+          fi
+          codesign -f -s - --entitlements "$APP_ROOT/Project/Entitlements/Public.entitlements" "$WORK/Payload/DolphiniOS.app"
+          mkdir -p "$GITHUB_WORKSPACE/products"
+          (cd "$WORK" && zip -qry "$GITHUB_WORKSPACE/products/Phactory-Dolphin.ipa" Payload)
+          ls -lh "$GITHUB_WORKSPACE/products"
+          echo "UPSTREAM_SHA=$(git -C "$GITHUB_WORKSPACE/dolphin" rev-parse --short HEAD)" >> "$GITHUB_ENV"
+
+      - name: Upload build log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: xcodebuild-log
+          path: xcodebuild.log
+
+      - name: Publish to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Phactory Dolphin build ${{ github.run_number }} (DolphiniOS ${{ env.UPSTREAM_REF }} @ ${{ env.UPSTREAM_SHA }})
+          make_latest: true
+          body: |
+            Unsigned DolphiniOS build for iPhone.
+            Install: open **Phactory-Dolphin.ipa** on your iPhone, share it to SideStore, and install.
+            Launch it through StikDebug to turn on JIT.
+          files: products/Phactory-Dolphin.ipa
